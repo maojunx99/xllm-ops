@@ -313,8 +313,9 @@ static ge::graphStatus LaserAttentionTilingFunc(gert::TilingContext* context)
             return ge::GRAPH_FAILED;
         }
         constexpr int32_t minCompactRows = 32768;
-        const bool compact = tiling.tilingData.get_headGroupSize() > 1 &&
-            qRows == kvRows && qRows >= minCompactRows;
+        // The mixed kernels address query and key tiles independently. Long
+        // dense MHA and rectangular GQA can use the same packed diagonals.
+        const bool compact = qRows >= minCompactRows && kvRows >= minCompactRows;
         tiling.tilingData.set_compactMode(compact);
         // The mixed kernel stores PV accumulation in FP32 outside of its BF16 output.
         workspaces[0] += batchSize * headNum * qRows * headDim * sizeof(float);
