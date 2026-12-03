@@ -20,6 +20,8 @@
 
 namespace Address {
     class AddressMappingVectorForwardOnline {
+        DenseRoundMapping dense_round_;
+
     public:
         // B N S D 格式的基础信息
         int64_t batchSize_;                    // batch批次的大小
@@ -73,6 +75,10 @@ namespace Address {
         __aicore__ __inline__ void
         forward_addrMapping_pre(ForWardAddrOnline *addr, int64_t &addr_len, int64_t round_id)
         {
+            if (dense_round_.IsEnabled()) {
+                dense_round_.Map(addr, addr_len, round_id);
+                return;
+            }
             if (this->coreNum_ == 0) {
                 return;
             }
@@ -507,6 +513,14 @@ namespace Address {
             set_init_offset();
         }
 
+        __aicore__ __inline__ void EnableDenseRoundMapping()
+        {
+            if (!isTriangle_ && !sparseMode_) {
+                dense_round_.Init(blockNumPerCol_, blockNumPerRow_, totalRows_,
+                    headNum_, coreNum_, coreIndex_, ky_, kx_);
+            }
+        }
+
         /**
          * 总轮次
          * @return
@@ -541,6 +555,9 @@ namespace Address {
          */
         __aicore__ __inline__ bool is_running(int64_t round_id)
         {
+            if (dense_round_.IsEnabled()) {
+                return dense_round_.IsRunning(round_id);
+            }
             if (this->blockNumPerRow_ == 0) {
                 return false;
             }

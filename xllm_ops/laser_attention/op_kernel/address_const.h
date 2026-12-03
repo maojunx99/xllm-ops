@@ -13,6 +13,9 @@
 #ifndef __ADDRESS_CONST_H__
 #define __ADDRESS_CONST_H__
 
+#include <cstdint>
+#include <limits>
+
 namespace Address {
     // 定义常量
     const int SIZE_128 = 128;
@@ -28,6 +31,15 @@ namespace Address {
     const int ATTENTION_SCORE_BLOCK_SIZE = BASE_BLOCK_LENGTH * BASE_BLOCK_LENGTH;
     const int ROWSUM_BLOCK_SIZE = SIZE_128;
     const int OUTPUT_BLOCK_SIZE = SIZE_128 * BASE_BLOCK_LENGTH;
+
+    __aicore__ __inline__ int32_t MixedDenseBlocksPerRound(int32_t keyRows)
+    {
+        constexpr int32_t maxKeyTiles = 32;
+        constexpr int32_t queryPair = 2;
+        const int32_t keyTiles = keyRows / BASE_BLOCK_LENGTH;
+        // Bound the section count for a long Q with short K.
+        return (keyTiles < maxKeyTiles ? keyTiles : maxKeyTiles) * queryPair;
+    }
 
 
     // 反向最长的分段数
@@ -105,6 +117,90 @@ namespace Address {
         int32_t kx;   // 行数
         int32_t ky;   // 列数
         int32_t k;    // 基本块的数量
+    };
+
+    // A dense round covers at most two row groups when its column tile count
+    // fits a key row. Use tile coordinates to keep address decoding in 32 bits.
+    class DenseRoundMapping {
+    public:
+        __aicore__ __inline__ void Init(int64_t queryTiles, int64_t keyTiles, int64_t totalRows,
+            int64_t headsPerBatch, int64_t cores, int64_t core, int64_t rowsPerRound, int64_t columnsPerRound)
+        {
+            columnsPerRound_ = 0;
+            if (queryTiles <= 0 || rowsPerRound <= 0 || queryTiles % rowsPerRound != 0 ||
+                columnsPerRound <= 0 || keyTiles < columnsPerRound || headsPerBatch <= 0 ||
+                cores <= 0 || core >= cores ||
+                totalRows > std::numeric_limits<uint32_t>::max()) {
+                return;
+            }
+            const int64_t rowGroups = totalRows / rowsPerRound;
+            const int64_t groupsOnCore = rowGroups / cores + (core < rowGroups % cores);
+            const int64_t columnLimit = groupsOnCore * keyTiles;
+            if (columnLimit > std::numeric_limits<uint32_t>::max()) {
+                return;
+            }
+            queryTiles_ = queryTiles;
+            keyTiles_ = keyTiles;
+            headsPerBatch_ = headsPerBatch;
+            firstRow_ = core * rowsPerRound;
+            rowStride_ = cores * rowsPerRound;
+            rowsPerRound_ = rowsPerRound;
+            columnsPerRound_ = columnsPerRound;
+            columnLimit_ = columnLimit;
+        }
+
+        __aicore__ __inline__ bool IsEnabled() const
+        {
+            return columnsPerRound_ != 0;
+        }
+
+        __aicore__ __inline__ bool IsRunning(int64_t round) const
+        {
+            return static_cast<uint64_t>(round) * columnsPerRound_ < columnLimit_;
+        }
+
+        __aicore__ __inline__ void Map(ForWardAddrOnline *addr, int64_t &count, int64_t round) const
+        {
+            if (!IsRunning(round)) {
+                count = 0;
+                return;
+            }
+            const uint32_t begin = static_cast<uint32_t>(round) * columnsPerRound_;
+            const uint32_t row = begin / keyTiles_;
+            const uint32_t column = begin - row * keyTiles_;
+            const uint32_t globalRow = row * rowStride_ + firstRow_;
+            const uint32_t remaining = columnLimit_ - begin;
+            const uint32_t length = remaining < columnsPerRound_ ? remaining : columnsPerRound_;
+            const uint32_t room = keyTiles_ - column;
+            const uint32_t first = length < room ? length : room;
+            addr[0] = MakeSection(globalRow, column, first);
+            count = 1;
+            if (length > first) {
+                addr[1] = MakeSection(globalRow + rowStride_, 0, length - first);
+                count = 2;
+            }
+        }
+
+    private:
+        __aicore__ __inline__ ForWardAddrOnline MakeSection(uint32_t row, uint32_t column, uint32_t length) const
+        {
+            const uint32_t flatHead = row / queryTiles_;
+            const uint32_t batch = flatHead < headsPerBatch_ ? 0 : flatHead / headsPerBatch_;
+            const uint32_t head = flatHead - batch * headsPerBatch_;
+            return {static_cast<int32_t>(batch), static_cast<int32_t>(head),
+                static_cast<int32_t>(row - flatHead * queryTiles_),
+                static_cast<int32_t>(column), static_cast<int32_t>(length), static_cast<int32_t>(rowsPerRound_),
+                static_cast<int32_t>(length * rowsPerRound_)};
+        }
+
+        uint32_t queryTiles_ = 0;
+        uint32_t keyTiles_ = 0;
+        uint32_t headsPerBatch_ = 0;
+        uint32_t firstRow_ = 0;
+        uint32_t rowStride_ = 0;
+        uint32_t rowsPerRound_ = 0;
+        uint32_t columnsPerRound_ = 0;
+        uint32_t columnLimit_ = 0;
     };
 
     // vector的全局信息

@@ -21,6 +21,8 @@
 namespace Address {
     template<typename TYPE>
     class AddressMappingForwardOnline {
+        DenseRoundMapping dense_round_;
+
     public:
         // B N S D的格式
         int64_t batchSize_;                        // 批次
@@ -67,6 +69,10 @@ namespace Address {
         __aicore__ __inline__ void
         forward_addrMapping_pre(ForWardAddrOnline *addr, int64_t &addr_len, int64_t round_id)
         {
+            if (dense_round_.IsEnabled()) {
+                dense_round_.Map(addr, addr_len, round_id);
+                return;
+            }
             if (this->coreNum_ == 0) {
                 return;
             }
@@ -665,6 +671,9 @@ namespace Address {
          */
         __aicore__ __inline__ bool is_running(int64_t round_id)
         {
+            if (dense_round_.IsEnabled()) {
+                return dense_round_.IsRunning(round_id);
+            }
             if (this->blockNumPerRow_ == 0) {
                 return false;
             }
@@ -687,10 +696,7 @@ namespace Address {
         __aicore__ __inline__ void set_tiling(int64_t core_num, int64_t local_core_index,
             int64_t block_num_per_core, int64_t ky)
         {
-            if (this->ky_ == 0) {
-                return;
-            }
-            if (this->blockNumPerCore_ == 0) {
+            if (core_num <= 0 || block_num_per_core <= 0 || ky <= 0) {
                 return;
             }
             // 初始化
@@ -724,6 +730,14 @@ namespace Address {
                                                 segment_line_per_round; // 处理完所有行数所需要的次数
             int64_t total_block_num = totalRounds_segment_line * this->ky_ * this->blockNumPerRow_; // 总共的基本块
             this->totalRounds_ = (total_block_num + this->blockNumPerCore_ - 1) / this->blockNumPerCore_;
+        }
+
+        __aicore__ __inline__ void EnableDenseRoundMapping()
+        {
+            if (!isTriangle_ && !sparseMode_) {
+                dense_round_.Init(blockNumPerColumn_, blockNumPerRow_, totalLines_,
+                    headNum_, coreNum_, localCoreIndex_, ky_, kx_);
+            }
         }
 
         /**
