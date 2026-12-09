@@ -147,6 +147,7 @@ namespace Address {
             rowsPerRound_ = rowsPerRound;
             columnsPerRound_ = columnsPerRound;
             columnLimit_ = columnLimit;
+            groups_=rowGroups;
         }
 
         __aicore__ __inline__ bool IsEnabled() const
@@ -154,9 +155,34 @@ namespace Address {
             return columnsPerRound_ != 0;
         }
 
+        uint32_t groups_=0,firstStop_=0,rounds_=0,extra_=0;
+        uint32_t starts_[8],limits_[8],partners_[8],startRounds_[8];
+        __aicore__ inline int Rebalance(int id,int* assigned,int* quota) {
+            if (!IsEnabled() || rowStride_!=48 || groups_<768) return 0;
+            int gap=quota[id]-assigned[id];
+            if (gap<0) columnLimit_=quota[id]*keyTiles_;
+            firstStop_=(columnLimit_+columnsPerRound_-1)/columnsPerRound_;
+            rounds_=firstStop_;
+            if(gap<=0) return rounds_;
+            int skip=0;
+            for(int i=0;i<id;++i)if(quota[i]>assigned[i])skip+=quota[i]-assigned[i];
+            for(int i=0;i<24 && gap>0;++i){
+              int pool=assigned[i]-quota[i];
+              if(pool<=0)continue;
+              if(skip>=pool){skip-=pool;continue;}
+              int n=gap<pool-skip?gap:pool-skip;
+              uint32_t start=(quota[i]+skip)*keyTiles_;
+              uint32_t limit=start+n*keyTiles_;
+              starts_[extra_]=start; limits_[extra_]=limit;
+              partners_[extra_]=i*2; startRounds_[extra_]=rounds_;
+              rounds_+=(limit+columnsPerRound_-1)/columnsPerRound_-start/columnsPerRound_;
+              extra_++;skip=0;gap-=n;
+            }
+            return rounds_;
+        }
         __aicore__ __inline__ bool IsRunning(int64_t round) const
         {
-            return static_cast<uint64_t>(round) * columnsPerRound_ < columnLimit_;
+            return rounds_ ? round<rounds_ : static_cast<uint64_t>(round) * columnsPerRound_ < columnLimit_;
         }
 
         __aicore__ __inline__ void Map(ForWardAddrOnline *addr, int64_t &count, int64_t round) const
@@ -165,12 +191,21 @@ namespace Address {
                 count = 0;
                 return;
             }
-            const uint32_t begin = static_cast<uint32_t>(round) * columnsPerRound_;
+            uint32_t begin = static_cast<uint32_t>(round) * columnsPerRound_;
+            uint32_t limit=columnLimit_, firstRow=firstRow_, width=columnsPerRound_;
+            if(extra_ && round>=firstStop_) {
+                int e=extra_-1;
+                while(e>0 && round<startRounds_[e])--e;
+                uint32_t firstStop_=startRounds_[e], addStart_=starts_[e],addLimit_=limits_[e],partnerRow_=partners_[e];
+                begin=(round-firstStop_+addStart_/columnsPerRound_)*columnsPerRound_;
+                firstRow=partnerRow_; limit=addLimit_;
+                if(begin<addStart_) {width-=addStart_-begin;begin=addStart_;}
+            }
             const uint32_t row = begin / keyTiles_;
             const uint32_t column = begin - row * keyTiles_;
-            const uint32_t globalRow = row * rowStride_ + firstRow_;
-            const uint32_t remaining = columnLimit_ - begin;
-            const uint32_t length = remaining < columnsPerRound_ ? remaining : columnsPerRound_;
+            const uint32_t globalRow = row * rowStride_ + firstRow;
+            const uint32_t remaining = limit - begin;
+            const uint32_t length = remaining < width ? remaining : width;
             const uint32_t room = keyTiles_ - column;
             const uint32_t first = length < room ? length : room;
             addr[0] = MakeSection(globalRow, column, first);

@@ -513,6 +513,10 @@ namespace Address {
             set_init_offset();
         }
 
+        __aicore__ inline void Rebalance(int id,int* assigned,int* quota) {
+            auto count=dense_round_.Rebalance(id,assigned,quota);
+            if(count>0)totalRounds_=count;
+        }
         __aicore__ __inline__ void EnableDenseRoundMapping()
         {
             if (!isTriangle_ && !sparseMode_) {

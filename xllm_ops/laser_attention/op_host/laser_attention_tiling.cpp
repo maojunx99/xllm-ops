@@ -276,6 +276,7 @@ static ge::graphStatus LaserAttentionTilingFunc(gert::TilingContext* context)
                     rowSumSize + workspaceSize;
 
     tiling.tilingData.set_compactMode(0);
+    tiling.tilingData.set_sendPaddingRows(0);
     if (mixed) {
         const auto &qShape = context->GetInputShape(0)->GetStorageShape();
         const auto &kShape = context->GetInputShape(1)->GetStorageShape();
@@ -285,6 +286,8 @@ static ge::graphStatus LaserAttentionTilingFunc(gert::TilingContext* context)
         const int32_t kvRows = tiling.tilingData.get_kSeqLength();
         const int32_t headDim = tiling.tilingData.get_headDim();
         const int32_t tailMask = tiling.tilingData.get_windowLen();
+        const bool bsndOutput = layout != nullptr && !std::strcmp(layout, "BNSD_V16_TO_BSND");
+        const bool prepacked = bsndOutput || (layout != nullptr && !std::strcmp(layout, "BNSD_V16"));
         const auto keepProb = context->GetAttrs()->GetAttrPointer<float>(3);
         constexpr int32_t rowAlignment = 256;
         constexpr auto maxTilingDim = std::numeric_limits<int32_t>::max();
@@ -292,7 +295,7 @@ static ge::graphStatus LaserAttentionTilingFunc(gert::TilingContext* context)
         // and both kernels must agree on the number of launched cores.
         if (groupNum == 0 || groupNum != launchCoreCount ||
             key->GetDataType() != ge::DT_BF16 || layout == nullptr ||
-            std::strcmp(layout, "BNSD") != 0 ||
+            (std::strcmp(layout, "BNSD") != 0 && !prepacked) ||
             keepProb == nullptr || *keepProb != 1.0f ||
             context->GetOptionalInputShape(3) != nullptr ||
             context->GetOptionalInputShape(4) != nullptr ||
@@ -316,7 +319,31 @@ static ge::graphStatus LaserAttentionTilingFunc(gert::TilingContext* context)
         // The mixed kernels address query and key tiles independently. Long
         // dense MHA and rectangular GQA can use the same packed diagonals.
         const bool compact = qRows >= minCompactRows && kvRows >= minCompactRows;
-        tiling.tilingData.set_compactMode(compact);
+        if (prepacked && (!compact || batchSize != 1 || headNum != 3 || kShape.GetDim(1) != 1 || qRows != kvRows)) {
+            return ge::GRAPH_FAILED;
+        }
+        if (bsndOutput) {
+            const auto padding = context->GetAttrs()->GetAttrPointer<int32_t>(5);
+            const auto output = context->GetOutputShape(1);
+            if (output == nullptr || padding == nullptr || *padding < 0 || *padding > 15) {
+                return ge::GRAPH_FAILED;
+            }
+            const auto &shape = output->GetStorageShape();
+            const auto validRows = qRows - tailMask + *padding;
+            const bool flat = shape.GetDimNum() == 1 && shape.GetDim(0) == validRows * headNum * headDim;
+            const bool bsnd = shape.GetDimNum() == 4 && shape.GetDim(0) == 1 &&
+                shape.GetDim(1) == validRows && shape.GetDim(2) == headNum && shape.GetDim(3) == headDim;
+            if (!flat && !bsnd) {
+                std::cerr << "LaserAttention: invalid prepared BSND output descriptor; dims="
+                          << shape.GetDimNum() << ", Q=" << qRows << ", tail=" << tailMask
+                          << ", padding=" << *padding << std::endl;
+                return ge::GRAPH_FAILED;
+            }
+            tiling.tilingData.set_sendPaddingRows(*padding);
+            tiling.tilingData.set_compactMode(3);
+        } else {
+            tiling.tilingData.set_compactMode(prepacked ? 2 : compact);
+        }
         // The mixed kernel stores PV accumulation in FP32 outside of its BF16 output.
         workspaces[0] += batchSize * headNum * qRows * headDim * sizeof(float);
         context->SetTilingKey(2);

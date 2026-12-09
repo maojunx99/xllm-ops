@@ -12,17 +12,32 @@
 #include "aclnn_kernels/common/op_error_check.h"
 #include "aclnn_kernels/contiguous.h"
 #include "aclnn_kernels/pad.h"
+#include "aclnn_kernels/transpose.h"
 #include "aclnn_kernels/reshape.h"
 #include "aclnn_kernels/slice.h"
 #include "opdev/make_op_executor.h"
 #include "opdev/op_def.h"
 #include "opdev/op_executor.h"
 #include "opdev/op_log.h"
+#include "opdev/tensor_view_utils.h"
 
 namespace {
 constexpr int64_t kTileRows = 256;
 constexpr int64_t kTileWidth = 128;
+constexpr int64_t kMinPackedRows = 32768;
 constexpr int64_t kNoTailMask = std::numeric_limits<int32_t>::max();
+
+bool CanPackValue(const aclTensor* q, const aclTensor* k, const aclTensor* v, int64_t heads)
+{
+    const auto& query = q->GetViewShape();
+    const auto& value = v->GetViewShape();
+    return q->GetDataType() == op::DataType::DT_BF16 && k->GetDataType() == op::DataType::DT_BF16 &&
+        v->GetDataType() == op::DataType::DT_FLOAT16 && heads == 3 &&
+        value.GetDimNum() == 4 && value.GetDim(0) == 1 && value.GetDim(1) == 1 &&
+        value.GetDim(2) >= kMinPackedRows && value.GetDim(2) % kTileRows == 0 && value.GetDim(3) == kTileWidth &&
+        k->GetViewShape() == value && query.GetDimNum() == 4 && query.GetDim(0) == 1 &&
+        query.GetDim(1) == heads && query.GetDim(2) == value.GetDim(2) && query.GetDim(3) == kTileWidth;
+}
 
 int64_t AlignRows(int64_t rows)
 {
@@ -81,8 +96,32 @@ aclnnStatus LaunchLaserAttention(const aclTensor* q, const aclTensor* k, const a
     float scale, int64_t heads, const std::string& layout, float keepProb, int64_t tail, int64_t nextTokens,
     bool highPrecision, const aclTensor* stats, const aclTensor* result, aclOpExecutor* executor)
 {
+    auto internalLayout = layout;
+    if (layout == "BNSD" && CanPackValue(q, k, v, heads)) {
+        const int64_t rows = v->GetViewShape().GetDim(2);
+        const int64_t from[] = {rows / 16, 16, 8, 16};
+        const int64_t order[] = {0, 2, 1, 3};
+        const int64_t to[] = {1, 1, rows, kTileWidth};
+        const auto* lanes = Reshape(v, executor->AllocIntArray(from, 4), executor);
+        if (lanes == nullptr) {
+            return ACLNN_ERR_INNER_NULLPTR;
+        }
+        const auto* packed = Transpose(lanes, executor->AllocIntArray(order, 4), executor);
+        if (packed == nullptr) {
+            return ACLNN_ERR_INNER_NULLPTR;
+        }
+        const auto* packedView = Reshape(packed, executor->AllocIntArray(to, 4), executor);
+        if (packedView == nullptr) {
+            return ACLNN_ERR_INNER_NULLPTR;
+        }
+        v = DenseBnsd(packedView, executor);
+        if (v == nullptr) {
+            return ACLNN_ERR_INNER_NULLPTR;
+        }
+        internalLayout = "BNSD_V16";
+    }
     return ADD_TO_LAUNCHER_LIST_AICORE(LaserAttention, OP_INPUT(q, k, v, attenMask, alibiMask, dropMask),
-        OP_OUTPUT(stats, result), OP_ATTR(scale, heads, layout, keepProb, tail, nextTokens, highPrecision));
+        OP_OUTPUT(stats, result), OP_ATTR(scale, heads, internalLayout, keepProb, tail, nextTokens, highPrecision));
 }
 } // namespace l0op
 
@@ -99,6 +138,12 @@ aclnnStatus aclnnLaserAttentionGetWorkspaceSize(const aclTensor* query, const ac
     const auto& q = query->GetViewShape();
     const auto& k = key->GetViewShape();
     const auto& v = value->GetViewShape();
+    const bool bsndOutput = std::strcmp(inputLayout, "BNSD_V16_TO_BSND") == 0;
+    const bool prepacked = bsndOutput || std::strcmp(inputLayout, "BNSD_V16") == 0;
+    if (prepacked && (!CanPackValue(query, key, value, headNum) || !op::IsContiguous(value) ||
+        attentionOutOut->GetDataType() != op::DataType::DT_BF16 || !op::IsContiguous(attentionOutOut))) {
+        return ACLNN_ERR_PARAM_INVALID;
+    }
     const bool mixed = query->GetDataType() == op::DataType::DT_BF16 && value->GetDataType() == op::DataType::DT_FLOAT16;
     const bool needsPadding = q.GetDimNum() == 4 && k.GetDimNum() == 4 && v.GetDimNum() == 4 &&
         (q.GetDim(2) % kTileRows != 0 || k.GetDim(2) % kTileRows != 0 || q.GetDim(3) != kTileWidth);
@@ -113,9 +158,20 @@ aclnnStatus aclnnLaserAttentionGetWorkspaceSize(const aclTensor* query, const ac
         if (queryDense == nullptr || keyDense == nullptr || valueDense == nullptr) {
             return ACLNN_ERR_INNER_NULLPTR;
         }
+        const aclTensor* result = attentionOutOut;
+        if (bsndOutput) {
+            // Torch's generic ACL adapter records the storage as one flat
+            // dimension. Retain the same buffer with its BSND descriptor.
+            const auto& shape = attentionOutOut->GetViewShape();
+            result = plan->CreateView(attentionOutOut, shape, shape,
+                attentionOutOut->GetViewStrides(), attentionOutOut->GetViewOffset());
+            if (result == nullptr) {
+                return ACLNN_ERR_INNER_NULLPTR;
+            }
+        }
         const auto rc = l0op::LaunchLaserAttention(queryDense, keyDense, valueDense, attenMaskOptional, alibiMaskOptional,
             dropMaskOptional, scaleValue, headNum, inputLayout, keepProb, preTokens, nextTokens, isHighPrecision,
-            softmaxLogMaxSumOut, attentionOutOut, plan.get());
+            softmaxLogMaxSumOut, result, plan.get());
         if (rc != ACLNN_SUCCESS) {
             return rc;
         }
