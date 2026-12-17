@@ -72,6 +72,11 @@ echo 'from .union_sparse_gen import union_sparse_gen' > "$u/torch_extension/__in
 sed -i 's/from cann_ops_transformer.utils.arg_check/from ..utils.arg_check/' \
     torch_extension/cann_ops_transformer/op_builder/builder.py
 
+# The standard installer writes to ASCEND_OPP_PATH, not ASCEND_CUSTOM_OPP_PATH.
+# Resolve the dedicated ACLNN library without requiring per-service exports.
+sed -i '/TryLoadCustOpApiFromEnv("ASCEND_CUSTOM_OPP_PATH"/a\    TryLoadCustOpApiFromEnv("ASCEND_OPP_PATH", "/vendors/qwen4_transformer/op_api/lib/", handlers, loadedPaths);' \
+    torch_extension/cann_ops_transformer/common/aclnn_common.h
+
 # The 9.1 package already registers the LightningIndexer schemas.
 # Use an independent dispatcher namespace even if both wheels are imported.
 sed -i 's/Library("cann_ops_transformer",/Library("xllm_qwen4",/g' \

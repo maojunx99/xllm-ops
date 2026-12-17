@@ -1,6 +1,6 @@
 # Qwen4 在 CANN 9.1 上的 A3 算子包
 
-适用环境为 Ascend 910_93、CANN 9.1.0、Python 3.12、PyTorch 2.10.0 和 torch_npu 2.10.0.post4。先按仓库说明准备基础 xLLM 算子，包括 MegaGDN。此扩展单独安装，不要覆盖已有的 custom_xllm_math 和 custom_transformer。
+适用环境为 Ascend 910_93、CANN 9.1.0、Python 3.12、PyTorch 2.10.0 和 torch_npu 2.10.0.post4。默认构建会将 Qwen4 算子安装到独立的 qwen4_transformer 目录，并将配套 wheel 安装到构建环境。保留原有的 custom_xllm_math 和 custom_transformer。
 
 | 算子 | 来源 |
 | --- | --- |
@@ -10,7 +10,19 @@
 
 上游代码遵循各自的 CANN Open Software License Agreement。脚本在临时目录中适配 UnionSparseGen 的编译布局和 PyTorch 绑定。自定义包注册到 `torch.ops.xllm_qwen4`，避免与系统已有的 LightningIndexer 同名注册。索引和元数据须成对使用。
 
-## 构建与使用
+## 默认构建
+
+在已初始化 CANN 和 ATB 环境的 xLLM 开发容器中，从 xLLM 根目录执行。
+
+```bash
+git submodule sync --recursive
+git submodule update --init --recursive
+python setup.py build
+```
+
+默认的 A3 构建在 CANN 9.1 上自动编译、安装 Qwen4 扩展。运行服务时使用同一 Python 环境。首次构建会从 GitCode 获取上表中固定版本的源码。离线构建可提前将这两份 git archive 放在 `third_party/xllm_ops/build_out/qwen4/`，无需预装 Qwen4 二进制包。
+
+## 单独构建和自定义安装
 
 在 xllm_ops 根目录执行。构建依赖与 build_ops_transformer.sh 一致，离线时可将同版本的 ops-transformer.tar.gz 和 ops-nn.tar.gz 两份 git archive 文件放入输出目录。
 
