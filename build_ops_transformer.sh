@@ -161,11 +161,23 @@ build_ops() {
         echo ""
     fi
 
-    bash build.sh --pkg --soc="${SOC}" --vendor_name="${VENDOR_NAME}" --ops="${ops_str}" -j"${JOBS}" -"${OPT_LEVEL}"
+    local pkg_args=(--soc="$SOC" --vendor_name="$VENDOR_NAME" -j"$JOBS" -"$OPT_LEVEL")
+    if needs_qwen4_backport; then
+        echo "[INFO] Including Qwen4 kernels in custom_transformer"
+        bash "$SCRIPT_DIR/build_qwen4_cann91.sh" "$ops_str" "${pkg_args[@]}"
+    else
+        bash build.sh --pkg --ops="$ops_str" "${pkg_args[@]}"
+    fi
     cd "${SCRIPT_DIR}"
 
     echo "Build completed."
     echo ""
+}
+
+# Only the CANN 9.1 A3 PyTorch build needs this backport.
+needs_qwen4_backport() {
+    [[ "$BUILD_TORCH_EXTENSION" == true && ",$SOC," == *,ascend910_93,* ]] &&
+        grep -Eq '^Version=9[.]1([.]|$)' "$ASCEND_HOME_PATH/compiler/version.info"
 }
 
 # -----------------------------------------------------------------------------
@@ -182,7 +194,7 @@ install_package() {
         exit 1
     fi
 
-    local build_out_dir="${1:-$OPS_TRANSFORMER_DIR/build_out}"
+    local build_out_dir="${OPS_TRANSFORMER_DIR}/build_out"
     if [[ ! -d "${build_out_dir}" ]]; then
         echo "Error: build output directory not found: ${build_out_dir}"
         exit 1
@@ -213,7 +225,7 @@ install_package() {
 
     # 补写 config.ini：install.sh 在显式 --install-path 时只写 set_env.bash，
     # 不会更新 vendors/config.ini，需在此手动把 custom_transformer 加入 load_priority。
-    update_vendor_config "${install_path}" "${2:-$VENDOR_NAME}"
+    update_vendor_config "${install_path}"
 
     echo "Artifacts installed (vendor directory installed, config.ini written)."
     echo ""
@@ -222,6 +234,10 @@ install_package() {
 install_artifacts() {
     if [[ "${INSTALL_ARTIFACTS}" == "true" ]]; then
         install_package
+        if needs_qwen4_backport; then
+            python3 -m pip install --no-index --no-deps --force-reinstall \
+                "$OPS_TRANSFORMER_DIR"/build_out/cann_ops_transformer_qwen4-*.whl
+        fi
     else
         echo "[INFO] skip artifact installation (--no-install)"
     fi
@@ -241,7 +257,7 @@ update_vendor_config() {
 
     # vendor 目录名：CMake 打包时会将 install.sh 中的 vendor_name 替换为
     # ${VENDOR_NAME}_transformer（即 custom_transformer）
-    local vendor_name="${2}_transformer"
+    local vendor_name="${VENDOR_NAME}_transformer"
 
     echo "[INFO] post-install: write config.ini for vendor '${vendor_name}'"
 
@@ -321,26 +337,6 @@ parse_args() {
     done
 }
 
-# CANN 9.1 on A3 needs a separate operator namespace for the Qwen4 indexer.
-build_qwen4_extension() {
-    local action="$1"
-    local version_file="${ASCEND_HOME_PATH}/compiler/version.info"
-    if [[ "${BUILD_TORCH_EXTENSION}" != true || ",${SOC}," != *,ascend910_93,* ]] ||
-        ! grep -Eq '^Version=9[.]1([.]|$)' "${version_file}"; then
-        return
-    fi
-
-    local out="${SCRIPT_DIR}/build_out/qwen4"
-    if [[ "${action}" != install ]]; then
-        echo "[INFO] Building Qwen4 operators for CANN 9.1 on A3"
-        bash "${SCRIPT_DIR}/build_qwen4_cann91.sh" "${out}"
-    fi
-    if [[ "${action}" != build && "${INSTALL_ARTIFACTS}" == true ]]; then
-        install_package "${out}" qwen4
-        python3 -m pip install --no-index --no-deps --force-reinstall "${out}"/cann_ops_transformer_qwen4-*.whl
-    fi
-}
-
 # -----------------------------------------------------------------------------
 # 主流程
 # -----------------------------------------------------------------------------
@@ -394,7 +390,6 @@ main() {
             ;;
     esac
 
-    build_qwen4_extension "${action}"
     echo "All done."
 }
 

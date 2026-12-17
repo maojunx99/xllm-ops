@@ -2,13 +2,15 @@
 # Copyright 2026 The xLLM Authors.
 # SPDX-License-Identifier: Apache-2.0
 #
-# Build a private A3 extension against CANN 9.1. Never install over the
-# container's custom_transformer or custom_xllm_math packages.
+# Extend the standard custom_transformer package in a temporary source tree.
+# Only the PyTorch bindings need a separate namespace on CANN 9.1.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")" && pwd)
 base="$root/third_party/ops-transformer"
-out=${1:-"$root/build_out/qwen4"}
+base_ops=${1:?Pass the standard operator list from build_ops_transformer.sh}
+shift
+out="$root/build_out/qwen4"
 mkdir -p "$out"
 out=$(realpath "$out")
 work=$(mktemp -d "$out/build.XXXXXXXX")
@@ -72,11 +74,6 @@ echo 'from .union_sparse_gen import union_sparse_gen' > "$u/torch_extension/__in
 sed -i 's/from cann_ops_transformer.utils.arg_check/from ..utils.arg_check/' \
     torch_extension/cann_ops_transformer/op_builder/builder.py
 
-# The standard installer writes to ASCEND_OPP_PATH, not ASCEND_CUSTOM_OPP_PATH.
-# Resolve the dedicated ACLNN library without requiring per-service exports.
-sed -i '/TryLoadCustOpApiFromEnv("ASCEND_CUSTOM_OPP_PATH"/a\    TryLoadCustOpApiFromEnv("ASCEND_OPP_PATH", "/vendors/qwen4_transformer/op_api/lib/", handlers, loadedPaths);' \
-    torch_extension/cann_ops_transformer/common/aclnn_common.h
-
 # The 9.1 package already registers the LightningIndexer schemas.
 # Use an independent dispatcher namespace even if both wheels are imported.
 sed -i 's/Library("cann_ops_transformer",/Library("xllm_qwen4",/g' \
@@ -89,5 +86,10 @@ sed -i 's/TORCH_LIBRARY_IMPL(cann_ops_transformer,/TORCH_LIBRARY_IMPL(xllm_qwen4
     attention/union_sparse_gen/torch_extension/csrc/union_sparse_gen.cpp
 
 bash build.sh --torch_extension_only --vendor_name=qwen4 --ops="$ops"
-bash build.sh --pkg --soc=ascend910_93 --vendor_name=qwen4 --ops="$ops" -j"${MAX_JOBS:-16}" -O3
-cp build_out/cann_ops_transformer_qwen4-*.whl build_out/cann-ops-transformer-qwen4_linux-aarch64.run "$out/"
+# Package the original Python bindings and all device kernels together.
+# The Qwen4 bindings are installed separately by install_artifacts.
+cp build_out/cann_ops_transformer_qwen4-*.whl "$work/"
+rm -f torch_extension/dist/cann_ops_transformer_qwen4-*.whl
+cp "$base"/build_out/cann_ops_transformer_custom-*.whl torch_extension/dist/
+bash build.sh --pkg --ops="$base_ops,$ops" "$@"
+cp build_out/cann-ops-transformer-custom_linux-aarch64.run "$work"/cann_ops_transformer_qwen4-*.whl "$base/build_out/"

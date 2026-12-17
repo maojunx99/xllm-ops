@@ -1,6 +1,6 @@
 # Qwen4 在 CANN 9.1 上的 A3 算子包
 
-适用环境为 Ascend 910_93、CANN 9.1.0、Python 3.12、PyTorch 2.10.0 和 torch_npu 2.10.0.post4。默认构建会将 Qwen4 算子安装到独立的 qwen4_transformer 目录，并将配套 wheel 安装到构建环境。保留原有的 custom_xllm_math 和 custom_transformer。
+适用环境为 Ascend 910_93、CANN 9.1.0、Python 3.12、PyTorch 2.10.0 和 torch_npu 2.10.0.post4。默认构建将六个 Qwen4 算子和已有算子一起打包到 custom_transformer，保留 custom_xllm_math。构建脚本会为 Qwen4 安装独立的 PyTorch 绑定 cann_ops_transformer_qwen4。
 
 | 算子 | 来源 |
 | --- | --- |
@@ -22,31 +22,26 @@ python setup.py build
 
 默认的 A3 构建在 CANN 9.1 上自动编译、安装 Qwen4 扩展。运行服务时使用同一 Python 环境。首次构建会从 GitCode 获取上表中固定版本的源码。离线构建可提前将这两份 git archive 放在 `third_party/xllm_ops/build_out/qwen4/`，无需预装 Qwen4 二进制包。
 
-## 单独构建和自定义安装
+## 运行与验证
 
-在 xllm_ops 根目录执行。构建依赖与 build_ops_transformer.sh 一致，离线时可将同版本的 ops-transformer.tar.gz 和 ops-nn.tar.gz 两份 git archive 文件放入输出目录。
-
-```bash
-source /usr/local/Ascend/ascend-toolkit/set_env.sh
-git submodule update --init --recursive third_party/ops-transformer
-out="$PWD/build_out/qwen4"
-bash build_qwen4_cann91.sh "$out"
-```
-
-使用已有产物时直接从下面开始。选择新的安装目录，在启动 xLLM 的同一环境导出变量。需要保留基础 xLLM 的 LD_LIBRARY_PATH。
+在启动脚本中加载 CANN 和 ATB 后，执行以下命令，再启动 xLLM。CANN 9.1 在已有 FLA 自定义算子路径的环境中需要显式加载标准 custom_transformer 环境，才能发现 AICPU 元数据内核。
 
 ```bash
-dest="$out/runtime"
-mkdir -p "$dest"
-bash "$out"/cann-ops-transformer-qwen4_linux-aarch64.run --noexec --extract="$dest/opp"
-python -m pip install --no-deps --target "$dest/python" "$out"/cann_ops_transformer_qwen4-*.whl
-export ASCEND_CUSTOM_OPP_PATH="$dest/opp/packages/vendors/qwen4_transformer${ASCEND_CUSTOM_OPP_PATH:+:$ASCEND_CUSTOM_OPP_PATH}"
-export PYTHONPATH="$dest/python${PYTHONPATH:+:$PYTHONPATH}"
-python -c 'import torch, cann_ops_transformer_qwen4; print(torch.ops.xllm_qwen4.generic_block_sparse_attention)'
+source "$ASCEND_OPP_PATH/vendors/custom_transformer/bin/set_env.bash"
 ```
 
-首次运行需编译 PyTorch C++ 绑定。使用与此包配套的 xLLM 分支 feat/qwen4-cann91，在 xLLM 仓库运行以下检查。
+如果此前使用了独立的 qwen4_transformer 设备包，请在干净的容器中验证，避免旧路径优先加载。首次运行需编译 PyTorch C++ 绑定。使用配套的 xLLM 分支 feat/qwen4-cann91，在 xLLM 仓库运行检查。
 
 ```bash
 python -m pytest -q tests/python/test_qwen4_moe.py tests/python_v2/test_graph_warmup.py
+```
+
+## 单独构建算子包
+
+从 xllm-ops 根目录执行以下命令。使用同一套打包和安装逻辑，产物在 `third_party/ops-transformer/build_out/` 中。
+
+```bash
+git submodule update --init --recursive third_party/ops-transformer
+bash build_ops_transformer.sh --soc=ascend910_93 build
+bash build_ops_transformer.sh --soc=ascend910_93 install
 ```
