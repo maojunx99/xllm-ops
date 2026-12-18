@@ -226,6 +226,12 @@ def replace_token_npu(forked_token_ids, last_step_output_token_ids):
     return custom_ops_lib.replace_token(forked_token_ids,
                                         last_step_output_token_ids)
 
+# rejection_sample (greedy or random speculative verification)
+def rejection_sample_npu(target_logits, draft_ids, draft_logits=None,
+                         uniforms=None, do_sample=None):
+    return custom_ops_lib.rejection_sample(
+        target_logits, draft_ids, draft_logits, uniforms, do_sample)
+
 
 def mtp_prepare_next_draft_npu(accepted_tokens, accepted_embeddings,
                                embedding_placeholder, base_positions,
@@ -430,6 +436,16 @@ def laser_attention_npu(query, key, value, scale_value, head_num,
         scale_value, head_num, input_layout, keep_prob, pre_tokens,
         next_tokens, is_high_precision,
     )
+
+
+# ring_attention_merge: one-shot merge of the partial attention outputs of ring
+# attention. partial_out [blocks, heads, padded_rows, cols] bf16 holds one
+# exp-sum-normalised output per K/V block, row_max and row_sum
+# [blocks, heads, padded_rows] fp32 their softmax statistics. Returns the merged
+# output [heads, padded_rows, cols] bf16; rows whose blocks are all empty
+# (row_max=-inf, row_sum=0) come out as zeros.
+def ring_attention_merge_npu(partial_out, row_max, row_sum):
+    return custom_ops_lib.ring_attention_merge(partial_out, row_max, row_sum)
 
 
 # x_flash_attention_infer: paged-KV flash-decoding attention (TND layout, causal mask).

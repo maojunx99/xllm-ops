@@ -233,6 +233,23 @@ std::tuple<at::Tensor, at::Tensor> laser_attention_impl_npu(
   return std::make_tuple(softmax_log_max_sum, attention_out);
 }
 
+// ring_attention_merge: one-shot merge of the partial attention outputs of ring
+// attention. partial_out [blocks, heads, padded_rows, cols] bf16, row_max and
+// row_sum [blocks, heads, padded_rows] fp32; out [heads, padded_rows, cols] bf16.
+at::Tensor ring_attention_merge_impl_npu(
+    const at::Tensor& partial_out,
+    const at::Tensor& row_max,
+    const at::Tensor& row_sum) {
+  const auto sizes = partial_out.sizes().vec();
+  at::Tensor out = at::empty({sizes[1], sizes[2], sizes[3]}, partial_out.options());
+  EXEC_NPU_CMD(aclnnRingAttentionMerge,
+               partial_out,
+               row_max,
+               row_sum,
+               out);
+  return out;
+}
+
 at::Tensor x_flash_attention_infer_impl_npu(
     const at::Tensor& query,
     const at::Tensor& key_cache,
@@ -973,6 +990,24 @@ at::Tensor replace_token_impl_npu(const at::Tensor& forked_token_ids,
   at::Tensor output = at::empty(forked_token_ids.sizes(), forked_token_ids.options());
   EXEC_NPU_CMD(aclnnReplaceToken, forked_token_ids, last_step_output_token_ids, output);
   return output;
+}
+
+at::Tensor rejection_sample_impl_npu(
+    const at::Tensor& target_logits,
+    const at::Tensor& draft_ids,
+    const c10::optional<at::Tensor>& draft_logits,
+    const c10::optional<at::Tensor>& uniforms,
+    const c10::optional<at::Tensor>& do_sample) {
+  at::Tensor tokens = at::empty({target_logits.size(0), target_logits.size(1)},
+                                target_logits.options().dtype(at::kLong));
+  EXEC_NPU_CMD(aclnnRejectionSample,
+               target_logits,
+               draft_ids,
+               draft_logits,
+               uniforms,
+               do_sample,
+               tokens);
+  return tokens;
 }
 
 std::tuple<at::Tensor,
@@ -3066,6 +3101,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("moe_fused_add_topk", &moe_fused_add_topk_impl_npu, "moe_fused_add_topk");
   m.def("moe_fused_reducesum_div", &moe_fused_reducesum_div_impl_npu, "moe_fused_reducesum_div");
   m.def("replace_token", &replace_token_impl_npu, "replace_token");
+  m.def("rejection_sample",
+        &rejection_sample_impl_npu,
+        "rejection_sample",
+        pybind11::arg("target_logits"),
+        pybind11::arg("draft_ids"),
+        pybind11::arg("draft_logits") = pybind11::none(),
+        pybind11::arg("uniforms") = pybind11::none(),
+        pybind11::arg("do_sample") = pybind11::none());
   m.def("mtp_prepare_next_draft",
         &mtp_prepare_next_draft_impl_npu,
         "mtp_prepare_next_draft");
@@ -3105,6 +3148,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("moe_gating_top_k_hash", &moe_gating_top_k_hash_impl_npu, "moe_gating_top_k_hash");
   m.def("hc_pre_inv_rms", &hc_pre_inv_rms_impl_npu, "hc_pre_inv_rms");
   m.def("laser_attention", &laser_attention_impl_npu, "laser_attention");
+  m.def("ring_attention_merge", &ring_attention_merge_impl_npu, "ring_attention_merge");
   m.def("x_flash_attention_infer", &x_flash_attention_infer_impl_npu, "x_flash_attention_infer");
   m.def("multi_latent_attention", &multi_latent_attention_impl_npu, "multi_latent_attention");
   m.def("kv_quant_sparse_flash_attention_va",

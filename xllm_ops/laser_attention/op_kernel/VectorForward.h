@@ -14,6 +14,7 @@
 
 #include "AddressMappingVectorForwardOnline.h"
 #include "matmul_const.h"
+#include "query_balance.h"
 
 #ifdef __DAV_C220_VEC__
 #define ROUND_UP_8(x) (((x) + 7) / 8 * 8)
@@ -43,8 +44,8 @@ public:
                                 int32_t windows_block_num,
                                 int32_t maskSeqLength,
                                 float scale,
-                                int32_t windowLen
-                                // INPUT_T scale
+                                int32_t windowLen,
+                                bool mixedDense = false
     );
     __aicore__ __inline__ void __set_mask(int32_t len)
     {
@@ -63,23 +64,25 @@ public:
 
     __aicore__ __inline__ void __set_reverse_mask(int32_t len)
     {
+        constexpr uint64_t all = ~uint64_t{0};
         if (len >= MASK_BASE) {
-            set_vector_mask((uint64_t)-1, (uint64_t)-1);
-            return;
-        }
-        int32_t lowMask = len - 64 > 0 ? len -64 : 0;
-        int32_t highMask = len - 64 >= 0 ? 64 : len;
-        if (len < MASK_HALF_BASE) {
-            set_vector_mask(0xffffffffffffffff, ~(((uint64_t)1 << highMask) - 1));
+            set_vector_mask(0, 0);
+        } else if (len < MASK_HALF_BASE) {
+            set_vector_mask(all, all << len);
         } else {
-            set_vector_mask(~(uint64_t)1 << (lowMask - 1), 0x0);
+            set_vector_mask(all << (len - MASK_HALF_BASE), 0);
         }
     }
 
-    template <int32_t RowmaxStoreRows = 16>
     __aicore__ inline void Run();
-    __aicore__ inline void EnableCompactDiagonal()
+    __aicore__ inline void SetBsndOutput()
     {
+        restoreOutputScale_ = true;
+    }
+    bool restoreOutputScale_ = false;
+    __aicore__ inline void EnableCompactDiagonal(bool pairedScores = false)
+    {
+        paired_scores_ = pairedScores;
         compact_diagonal_ = true;
         address.EnableDenseRoundMapping();
     }
@@ -221,7 +224,7 @@ private:
         int32_t ping_pong_flag, bool first_line, __gm__ WORKSPACE_T * attn_score_gm,
         __gm__ INPUT_T * attn_mask_gm, UB_FOR_SHORT_LEN_ATTN_SCORE ub_attn, bool sparse_flag, int32_t lines,
         __ubuf__ INPUT_T* maxJVectorUbAddr, __ubuf__ INPUT_T* lastMaxJVectorUbAddr,
-        __ubuf__ INPUT_T* subMaxValueResultVectorUbAddr, int rowsPerDiag, int rowmax_build_step, bool score_prefetched);
+        __ubuf__ INPUT_T* subMaxValueResultVectorUbAddr, int rowmax_build_step, bool score_prefetched);
     __aicore__ __inline__ void process_line_phase_one_for_short_seq_exp_and_rowsum(int32_t qk_triangle,
                                                                     PARAM_SHORT_SEQ_MAX param,
                                                                     int32_t ping_pong_flag,
@@ -231,7 +234,6 @@ private:
                                                                     int32_t offset,
                                                                     int32_t lines,
                                                                     bool sparse_flag);
-    template <int32_t RowmaxStoreRows>
     __aicore__ __inline__ void attention_score_short_double_line_one(int32_t sectionLoop, int32_t sectionNum,
         int32_t qk_triangle,  int32_t section_block_nums, int32_t tri_matrix_mask_offset,   // 128*128的三角阵中取第n行
         int32_t each_vector_proc_line_num, int32_t local_section_start_line_offset, bool isa_head_section,
@@ -272,6 +274,8 @@ private:
     __aicore__ __inline__ void form_diagmat(__ubuf__ float * diagmataddr, __ubuf__ float * vecaddr,
         __gm__ float * gm_addr, int step, int rowsPerDiag, int32_t local_section_start_line_offset,
         int32_t ping_pong_flag, int type);
+    __aicore__ __inline__ void StoreLogSumExp(__gm__ float *dst, __ubuf__ float *rowSum,
+        __ubuf__ INPUT_T *rowMax, __ubuf__ float *scratch, int32_t rows);
 
 private:
     __gm__ INPUT_T* __restrict__ gm_a_cube1;
@@ -309,6 +313,9 @@ private:
     float SCALE;
     // INPUT_T SCALE;
     INPUT_T FP16_SMALL_NUM = 5.9604644775390625e-8;
+    bool paired_scores_ = false;
+    static constexpr int stripe_ = 8;
+    __gm__ uint32_t* table_ = nullptr;
     bool compact_diagonal_ = false;
     int32_t block_per_core = IF_BF16 ? 8 : 64;
     int32_t ky = 2;
@@ -346,8 +353,8 @@ template <typename INPUT_T, bool IF_BF16, typename WORKSPACE_T> __aicore__ inlin
     int32_t windows_block_num,
     int32_t maskSeqLength,
     float scale,
-    int32_t windowLen
-    // INPUT_T scale
+    int32_t windowLen,
+    bool mixedDense
 )
 {
     gm_a_cube1 = (__gm__ INPUT_T *__restrict__)a_cube1;
@@ -372,6 +379,9 @@ template <typename INPUT_T, bool IF_BF16, typename WORKSPACE_T> __aicore__ inlin
 
     // 寻址模块的初始化
     int32_t sparse_mode = this->V_num == 0 ? 0 : 1;
+    if (mixedDense) {
+        this->block_per_core = Address::MixedDenseBlocksPerRound(kSeqLength);
+    }
     address.init(this->batch_num, this->head_num,
         this->q_seq_len, this->k_seq_len, this->maskSeqLength, this->qk_triangle, this->V_num, sparse_mode,
         this->block_per_core, this->ky);
@@ -382,6 +392,7 @@ template <typename INPUT_T, bool IF_BF16, typename WORKSPACE_T> __aicore__ inlin
     int32_t vector_id = get_subblockid(); // 0, 1
     address.set_core_info(core_num, cur_core_index, vector_id);
 
+    table_ = QueryBalance::Mailbox(reinterpret_cast<__gm__ float*>(d_rowsum_gm));
     diag_rowsum_gm = d_rowsum_gm;
     diag_rowmax_gm = d_rowmax_gm;
 
@@ -781,7 +792,6 @@ VectorForward<INPUT_T, IF_BF16, WORKSPACE_T>::RunBfloat16() {
   set_vector_mask((uint64_t)-1, (uint64_t)-1);
 }
 template <typename INPUT_T, bool IF_BF16, typename WORKSPACE_T>
-template <int32_t RowmaxStoreRows>
 __aicore__ inline void VectorForward<INPUT_T,
     IF_BF16, WORKSPACE_T>
 ::Run()
@@ -804,8 +814,14 @@ __aicore__ inline void VectorForward<INPUT_T,
     int32_t tri_matrix_offset[2] = {0};  // 三角块的offset
 
     // 大循环
-    for (int times_sync_cube = 0; times_sync_cube < address.get_total_round(); times_sync_cube++) {
+    const int total=address.get_total_round();
+    const int sampleAt = QueryBalance::SampleRound(paired_scores_, q_seq_len, k_seq_len, total, batch_num, head_num);
+    const int decideAt=sampleAt+sampleAt/6;
+    for (int64_t times_sync_cube = 0; times_sync_cube < address.get_total_round(); times_sync_cube++) {
         wait_flag_dev(AIC2AIVFLAGID);
+        if (times_sync_cube + 1 == decideAt) {
+            QueryBalance::Distribute(table_, q_seq_len, address, batch_num, head_num);
+        }
         // 开始计算
         int32_t sectionLoopTimes = qk_triangle == 0 ? 1 : 2;
         __ubuf__ float *fp32_test = reinterpret_cast<__ubuf__ float *>((uintptr_t)192 * 1024 - 128 * 4);
@@ -858,11 +874,16 @@ __aicore__ inline void VectorForward<INPUT_T,
 
             diagExpMaxJMatUbAddr = ub_short_seq_attn.diagExpMaxJMatPingUbAddr;
 
-            attention_score_short_double_line_one<RowmaxStoreRows>(sectionLoop, section.sectionNum, section.isTriangle,
+    const int pGroup=paired_scores_ ? (get_block_num()%24==0 ? stripe_ : 1) : 1;
+            const int sectionOffset=section.sectionBlockOffset[sectionLoop] -
+                (paired_scores_ && (sectionLoop & 1) ? (sectionBlockNum - 1)*BASE_BLOCK_DATA_NUM : 0);
+            const int mappedOffset=sectionOffset+((sectionOffset-static_cast<int>(get_block_idx())*block_per_core*BASE_BLOCK_DATA_NUM)/32768)*32768*(pGroup-1);
+            const int bankShift=(static_cast<int>(get_block_idx())%pGroup)*(32768-block_per_core*BASE_BLOCK_DATA_NUM);
+            attention_score_short_double_line_one(sectionLoop, section.sectionNum, section.isTriangle,
                 section.sectionBlockNums[sectionLoop], section.matrixMaskOffset, section.processLineNum,
-                section.sectionBlockOffset[sectionLoop], section.isHeadSection[sectionLoop],
+                mappedOffset, section.isHeadSection[sectionLoop],
                 section.isTailSection[sectionLoop], section.diagOffset[sectionLoop],
-                attn_score_gm + section.attentionScoreOffset, attn_mask_gm, ub_short_seq_attn, section.sparseFlag);
+                attn_score_gm + section.attentionScoreOffset + bankShift, attn_mask_gm, ub_short_seq_attn, section.sparseFlag);
 
             if (section.isTailSection[sectionLoop])
             {
@@ -883,6 +904,11 @@ __aicore__ inline void VectorForward<INPUT_T,
                 pipe_barrier(PIPE_V);
 
                 vdiv(buf_for_diag_fp32, tempUb, ljVectorUbAddr, 1, 1, 1, 1, 8, 8, 8);
+                if (restoreOutputScale_) {
+                    pipe_barrier(PIPE_V);
+                    // Preserve the reciprocal rounding before the exact binary scale.
+                    vmuls(buf_for_diag_fp32, buf_for_diag_fp32, 256.0f, 1, 1, 1, 8, 8);
+                }
                 pipe_barrier(PIPE_V);
                 set_vector_mask((uint64_t)-1, (uint64_t)-1);
 
@@ -895,6 +921,11 @@ __aicore__ inline void VectorForward<INPUT_T,
                     section.diagOffset[sectionLoop], 0, 64, vector_id, 0, 1);
                 set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
                 wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+
+                // The row is complete: keep its log-sum-exp for callers that attend one K/V
+                // block per call and merge the blocks themselves.
+                StoreLogSumExp(log_sum_max_gm + section.rowmaxOffset[sectionLoop], ljVectorUbAddr,
+                    ub_short_seq_attn.maxJVectorUbAddr, diagExpMaxJMatUbAddr, section.processLineNum);
             }
         }
         uint64_t mode4 = 2;
@@ -1375,7 +1406,7 @@ __aicore__ __inline__ void VectorForward<INPUT_T, IF_BF16, WORKSPACE_T>::LoadSco
 {
     copy_gm_to_ubuf(target, score + param.section_start_line_offset, 0, param.section_block_num,
         BASE_BLOCK_SIDE_LEN * rowPerTime / 16,
-        (BASE_BLOCK_DATA_NUM - rowPerTime * BASE_BLOCK_SIDE_LEN) / 16, 0);
+        ((paired_scores_ ? 2*(get_block_num()%24==0 ? stripe_ : 1) : 1) * BASE_BLOCK_DATA_NUM - rowPerTime * BASE_BLOCK_SIDE_LEN) / 16, 0);
 }
 
 template <typename INPUT_T, bool IF_BF16, typename WORKSPACE_T>
@@ -1396,7 +1427,6 @@ template <typename INPUT_T, bool IF_BF16, typename WORKSPACE_T> __aicore__ __inl
     int32_t lines, __ubuf__ INPUT_T* maxJVectorUbAddr,
     __ubuf__ INPUT_T* lastMaxJVectorUbAddr,
     __ubuf__ INPUT_T* subMaxValueResultVectorUbAddr,
-    int rowsPerDiag,
     int rowmax_build_step, bool score_prefetched)
 // 折半求
 {
@@ -1691,7 +1721,7 @@ template <typename INPUT_T, bool IF_BF16, typename WORKSPACE_T> __aicore__ __inl
                 param.section_block_num,
                 BASE_BLOCK_SIDE_LEN * rowPerTime / 16,
                 0,
-                ((BASE_BLOCK_DATA_NUM - rowPerTime * BASE_BLOCK_SIDE_LEN) + 0) / 16);
+                (((paired_scores_ ? 2*(get_block_num()%24==0 ? stripe_ : 1) : 1) * BASE_BLOCK_DATA_NUM - rowPerTime * BASE_BLOCK_SIDE_LEN) + 0) / 16);
     process_calc_sum(qk_triangle,
                         param,
                         ping_pong_flag,
@@ -1847,6 +1877,47 @@ template <typename INPUT_T, bool IF_BF16, typename WORKSPACE_T> __aicore__ __inl
 }
 
 template <typename INPUT_T, bool IF_BF16, typename WORKSPACE_T> __aicore__ __inline__ void VectorForward<INPUT_T,
+    IF_BF16, WORKSPACE_T>::StoreLogSumExp(__gm__ float *dst, __ubuf__ float *rowSum,
+    __ubuf__ INPUT_T *rowMax, __ubuf__ float *scratch, int32_t rows)
+{
+    // One log-sum-exp per row of the finished section: row max + ln(row sum). A row that saw no
+    // key has a zero sum and keeps ln(0) = -inf. The row max of the lines loop sits in groups of
+    // 16 slots with rowPerTime valid entries each: every group is converted where it lies (the
+    // groups are 32-byte aligned, a compacted one would not be) and gathered by the scalar unit.
+    // Run() calls this for the FP16 and the mixed Q/K paths; the BF16 path keeps its own sums.
+    if constexpr (!IF_BF16) {
+    constexpr int32_t slotsPerGroup = 16;
+    const int32_t groups = rows / rowPerTime;
+    __ubuf__ float *stridedMax = scratch;                         // groups * slotsPerGroup floats
+    __ubuf__ float *rowMaxFp32 = scratch + groups * slotsPerGroup; // rows floats
+    __ubuf__ float *logSum = rowMaxFp32 + rows;
+    for (int32_t group = 0; group < groups; ++group) {
+        __set_mask(rowPerTime);
+        vconv_f162f32(stridedMax + group * slotsPerGroup, rowMax + group * slotsPerGroup, 1, 1, 1, 8, 4);
+    }
+    set_vector_mask((uint64_t)-1, (uint64_t)-1);
+    set_flag(PIPE_V, PIPE_S, EVENT_ID0);
+    wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
+    for (int32_t row = 0; row < rows; ++row) {
+        rowMaxFp32[row] = stridedMax[row / rowPerTime * slotsPerGroup + row % rowPerTime];
+    }
+    set_flag(PIPE_S, PIPE_V, EVENT_ID0);
+    wait_flag(PIPE_S, PIPE_V, EVENT_ID0);
+    __set_mask(rows);
+    vln(logSum, rowSum, 1, 1, 1, 8, 8);
+    pipe_barrier(PIPE_V);
+    vadd(logSum, logSum, rowMaxFp32, 1, 1, 1, 1, 8, 8, 8);
+    pipe_barrier(PIPE_V);
+    set_vector_mask((uint64_t)-1, (uint64_t)-1);
+    set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+    wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+    copy_ubuf_to_gm(dst, logSum, 0, 1, rows * SIZE_FP32 / BYTES_PER_BLOCK, 0, 0);
+    set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+    wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+    }
+}
+
+template <typename INPUT_T, bool IF_BF16, typename WORKSPACE_T> __aicore__ __inline__ void VectorForward<INPUT_T,
     IF_BF16, WORKSPACE_T>::updateRowsum(__ubuf__ float* ljVectorUbAddr,
                 __ubuf__ float* lastLjVectorUbAddr,
                 __ubuf__ float* subMaxValueResultVectorUbAddr,
@@ -1904,7 +1975,6 @@ template <typename INPUT_T, bool IF_BF16, typename WORKSPACE_T> __aicore__ __inl
 * 短序列一次拷贝
 */
 template <typename INPUT_T, bool IF_BF16, typename WORKSPACE_T>
-template <int32_t RowmaxStoreRows>
 __aicore__ __inline__ void VectorForward<INPUT_T,
     IF_BF16, WORKSPACE_T>::attention_score_short_double_line_one(int32_t sectionLoop, int32_t sectionNum,
     int32_t qk_triangle,       // 是否倒三角
@@ -1947,7 +2017,7 @@ __aicore__ __inline__ void VectorForward<INPUT_T,
     set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);   // 是不是应该放到lines循环上面？ -- 可以最后再看看
     set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID1);
 //  Tag：这里都是同个section;
-    constexpr int rowsPerDiag = RowmaxStoreRows;
+    constexpr int rowsPerDiag = 16;
     int rowmax_build_step=0; // 构造对角阵的迭代次数
     int rowsum_build_step=0; // 构造对角阵的迭代次数
     set_flag(PIPE_MTE3, PIPE_S, event_ids[rowmax_build_step]);
@@ -2015,7 +2085,6 @@ __aicore__ __inline__ void VectorForward<INPUT_T,
                                                 maxJVectorUbAddr + linesRound,               // 后期维护偏移
                                                 lastMaxJVectorUbAddr + linesRound,
                                                 subMaxValueResultVectorUbAddr + linesRound,
-                                                rowsPerDiag,
                                                 rowmax_build_step, prefetch_score);
 
         int32_t offset = lines * 128;
