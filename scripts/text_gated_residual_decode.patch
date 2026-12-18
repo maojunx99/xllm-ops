@@ -1,0 +1,100 @@
+--- a/mhc/text_gated_residual/op_host/text_gated_residual_tiling.cpp
++++ b/mhc/text_gated_residual/op_host/text_gated_residual_tiling.cpp
+@@ -259,7 +259,13 @@
+         }
+     }
+     const uint32_t fullBMaxM = a2TunedModel ? A2_MODEL_FULL_B_M_MAX : (needBackward == 0u ? 512u : 256u);
+-    const bool a2FullB = a2FullBModel && M >= 1u && M <= fullBMaxM;
++    // Qwen4 BF16 decode uses direct down projection and preloaded up weights.
++    const bool qwen4_decode = isDav2201 && aicNum >= 16u &&
++                              dtypeId == HC_DTYPE_BF16 && needBackward == 0u &&
++                              D == 8192u && R == 256u && C == 4u &&
++                              H == 2048u && M >= 1u && M <= 16u;
++    const bool a2FullB =
++        qwen4_decode || (a2FullBModel && M >= 1u && M <= fullBMaxM);
+     if (a2FullB)
+         mTask = M > 128u ? 128u : 64u;
+
+@@ -307,7 +313,7 @@
+     }
+     if (a2FullB) {
+         usedAic = aicNum;
+-        splitkFactor = 10u;
++        splitkFactor = qwen4_decode ? 1u : 10u;
+     }
+     if (usedAic == 0) {
+         usedAic = 1;
+--- a/mhc/text_gated_residual/op_kernel/text_gated_residual.cpp
++++ b/mhc/text_gated_residual/op_kernel/text_gated_residual.cpp
+@@ -82,13 +82,13 @@
+ }
+
+ #if defined(__CCE_AICORE__) && __CCE_AICORE__ == 220
+-template <class Element, bool TwoWaves, bool Direct128, class Tiling>
++template <class Element, bool TwoWaves, bool Direct128, bool DirectDown = false, class Tiling>
+ __aicore__ inline void RunHcA2FullB(GM_ADDR x, GM_ADDR wDown, GM_ADDR wUp, GM_ADDR wGate, GM_ADDR gamma, GM_ADDR mixed,
+                                     GM_ADDR inject, GM_ADDR invRms, GM_ADDR downPreAct, GM_ADDR upPreAct,
+                                     GM_ADDR userWs, GM_ADDR tiling, const Tiling& tilingData)
+ {
+     using Kernel = Catlass::Gemm::Kernel::SmallModelA2::HcForwardSmallFullBKernel<Element, 1, Catlass::Arch::AtlasA2,
+-                                                                                  Tiling, TwoWaves, Direct128>;
++                                                                                  Tiling, TwoWaves, Direct128, DirectDown>;
+     typename Kernel::Params params{};
+     params.ptrX = x;
+     params.ptrWDown = wDown;
+@@ -227,6 +227,13 @@
+         RunHcForward<Element, 1, false, true>(x, w_down, w_up, w_gate, gamma, mixed, inject, inv_rms, down_pre_act,
+                                               up_pre_act, userWs, tiling, tilingData);
+     } else if (TILING_KEY_IS(4) || TILING_KEY_IS(14) || TILING_KEY_IS(20) || TILING_KEY_IS(21)) {
++        if (tilingData.splitkFactor == 1u && tilingData.D == 8192u && tilingData.R == 256u &&
++            tilingData.C == 4u && tilingData.H == 2048u && tilingData.M >= 1u && tilingData.M <= 16u &&
++            tilingData.usedAic >= 16u && tilingData.needBackward == 0u) {
++            RunHcA2FullB<Element, false, false, true>(x, w_down, w_up, w_gate, gamma, mixed, inject, inv_rms, down_pre_act,
++                                                          up_pre_act, userWs, tiling, tilingData);
++            return;
++        }
+         const bool eligible = (tilingData.M >= 1u && tilingData.M <= 64u) && tilingData.D == 10240u &&
+                               tilingData.R == 320u && tilingData.C == 4u && tilingData.H == 2560u &&
+                               tilingData.usedAic >= 16u && tilingData.splitkFactor == 10u &&
+--- a/mhc/text_gated_residual/op_kernel/arch22/small_model_fullb/a2_fullb_kernel.hpp
++++ b/mhc/text_gated_residual/op_kernel/arch22/small_model_fullb/a2_fullb_kernel.hpp
+@@ -15,9 +15,9 @@
+ #include "a2_fullb_c1.hpp"
+ namespace Catlass::Gemm::Kernel::SmallModelA2 {
+ template <class Element, uint32_t C1SwizzleDir, class ArchTag_ = Arch::AtlasA2,
+-          class Tiling = HcForwardMulSumTilingData, bool TwoWaves = false, bool Direct128 = false>
++          class Tiling = HcForwardMulSumTilingData, bool TwoWaves = false, bool Direct128 = false, bool DirectDown = false>
+ struct HcForwardSmallFullBKernel : HcA2FullBCommon<Element, C1SwizzleDir, true, ArchTag_, Tiling> {
+-    static constexpr bool PreloadSmall = true;
++    static constexpr bool PreloadSmall = !DirectDown;
+     using Base = HcA2FullBCommon<Element, C1SwizzleDir, true, ArchTag_, Tiling>;
+     using Params = typename Base::Params;
+     using ArchTag = typename Base::ArchTag;
+@@ -31,11 +31,11 @@
+     using Base::L0B_STAGES_C0;
+     using Base::L1M0;
+     using Base::L1N0;
+-    using Base::L1K0;
++    static constexpr uint32_t L1K0 = DirectDown ? 2048u : Base::L1K0;
+     using Base::L1M1;
+     using Base::L1N1;
+     using Base::L1K1;
+-    using Base::L0K0;
++    static constexpr uint32_t L0K0 = DirectDown ? 512u : Base::L0K0;
+     using Base::RunMmad;
+     using Base::C0PreferN128;
+     using Base::C0PreferN32;
+@@ -359,7 +359,12 @@
+                             auto const& tensorGate = slot == 0 ? tensorGateS0 : tensorGateS1;
+                             auto tensorARow = GetTile(tensorXn, tla::MakeCoord(row, 0), tla::MakeShape(actualM, d));
+
+-                            if (C0PreferN128(actualM, nConcat, usedAic)) {
++                            if constexpr (DirectDown) {
++                                // Keep the full K accumulation on one core per output tile.
++                                RunSmallNCubesC0Direct<16u, 16u>(resource, tensorARow, tensorWDown, tensorWGate,
++                                                                tensorC0, tensorGate, 0, actualM, r, nConcat, d,
++                                                                blockIdx, usedAic, useCombine);
++                            } else if (C0PreferN128(actualM, nConcat, usedAic)) {
+                                 RunSmallNCubesC0Direct<64u, 128u>(resource, tensorARow, tensorWDown, tensorWGate,
+                                                                   tensorC0, tensorGate, 0, actualM, r, nConcat, d,
+                                                                   blockIdx, usedAic, useCombine, c0dpSmall ? row : 0u);

@@ -46,6 +46,10 @@ extract_ops ops-transformer "$transformer" attention/generic_block_sparse_attent
     attention/generic_block_sparse_attention_metadata mhc/text_gated_residual
 extract_ops ops-nn "$nn" index/union_sparse_gen
 
+# Apply only to the pinned sources in this temporary build directory.
+GIT_CEILING_DIRECTORIES="$work" git apply --ignore-space-change \
+    "$root/scripts/text_gated_residual_decode.patch"
+
 # ops-nn keeps ACLNN at the top level and has one tiler per architecture.
 # Use ops-transformer's op_host layout and compile only the arch22 tiler.
 mv index/union_sparse_gen attention/
